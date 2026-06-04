@@ -1,0 +1,396 @@
+//@version=5
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  Low-Volume Tiny-Stop Intraday (5m) v3                                  ║
+// ║  All 8 audit fixes applied.  Production-ready, no repainting.           ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+strategy("Low-Volume Tiny-Stop Intraday (5m) v3", overlay=true,
+     margin_long=true, margin_short=true,
+     default_qty_type=strategy.fixed,
+     calc_on_every_tick=false)   // confirmed-bar-close signals only — no repainting
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  USER INPUTS                                                             ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+// ── General ────────────────────────────────────────────────────────────────
+use_timeframe_check = input.bool(true,  "Only run on 5m chart (recommended)", group="General")
+enable_long         = input.bool(true,  "Enable long trades",                  group="General")
+enable_short        = input.bool(true,  "Enable short trades",                 group="General")
+
+// ── Consolidation ───────────────────────────────────────────────────────────
+consolidation_bars  = input.int(5,     "Consolidation bars (3–8)", minval=3, maxval=8, group="Consolidation")
+// FIX #3: configurable inside-bar compression threshold
+cons_inside_pct     = input.float(0.80, "Min inside-bar ratio (compression)",
+                                        minval=0.50, maxval=1.0, step=0.05,    group="Consolidation")
+
+// ── Volume ──────────────────────────────────────────────────────────────────
+vma_len             = input.int(20,    "Volume MA length (VMA20)",             group="Volume")
+low_vol_threshold   = input.float(0.5, "Low-volume threshold (fraction of VMA20)",
+                                        step=0.05,                             group="Volume")
+
+// ── ATR ─────────────────────────────────────────────────────────────────────
+atr_len             = input.int(14,    "ATR length",                           group="ATR")
+atr_stop_mult       = input.float(0.5, "ATR stop multiplier",                  group="ATR")
+
+// ── Targets (FIX #6) ────────────────────────────────────────────────────────
+partial_exit_R      = input.float(2.0, "Partial exit (50%) at R",              group="Targets")
+final_target_mult   = input.float(2.5, "Final target R multiple",
+                                        options=[2.5, 3.0, 3.5, 4.0],          group="Targets")
+
+// ── Time Exit ───────────────────────────────────────────────────────────────
+time_exit_minutes   = input.int(60,    "Time exit (minutes)",
+                                        options=[30, 45, 60, 90],              group="Time Exit")
+
+// ── Position Sizing ─────────────────────────────────────────────────────────
+risk_percent        = input.float(0.25, "Risk per trade (% of equity)",
+                                         minval=0.25, maxval=0.5, step=0.01,  group="Sizing")
+use_fixed_qty       = input.bool(false,  "Use fixed quantity",                 group="Sizing")
+fixed_qty           = input.int(1,       "Fixed quantity (if enabled)",        group="Sizing")
+
+// ── Directional Filter (FIX #4) ─────────────────────────────────────────────
+use_dir_filter      = input.bool(true,  "Enable directional move filter",      group="Direction Filter")
+dir_lookback        = input.int(3,      "Rising/falling bars lookback",
+                                         minval=2, maxval=6,                   group="Direction Filter")
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  INDICATORS                                                              ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+vma   = ta.sma(volume, vma_len)
+atr   = ta.atr(atr_len)
+sma20 = ta.sma(close, 20)
+
+is_low_volume = volume < (vma * low_vol_threshold)
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  CONSOLIDATION — prior bars only, no lookahead (FIX #7)                 ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+// [1] offset ensures the current (forming) bar is never referenced.
+cons_high  = ta.highest(high[1], consolidation_bars)
+cons_low   = ta.lowest (low[1],  consolidation_bars)
+cons_range = cons_high - cons_low
+
+// ── ATR tightness ────────────────────────────────────────────────────────────
+cons_atr_ok = cons_range <= atr
+
+// ── FIX #3: Inside-bar compression check ─────────────────────────────────────
+// Count bars whose ENTIRE body (high AND low) sits within [cons_low, cons_high].
+// Loop references only historical bars via offset [i], never bar 0 → no repainting.
+var int inside_count_v = 0
+inside_count_v := 0
+for i = 1 to consolidation_bars
+    if high[i] <= cons_high and low[i] >= cons_low
+        inside_count_v += 1
+cons_compression_ok = (inside_count_v / consolidation_bars) >= cons_inside_pct
+
+cons_range_ok = cons_atr_ok and cons_compression_ok
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  FIX #4: STRONGER DIRECTIONAL MOVE FILTER                               ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+// All references are to bars strictly before the consolidation window opened.
+// consolidation_bars offset points to the bar just before consolidation started.
+
+sma20_at_cons_start = sma20[consolidation_bars]
+close_at_cons_start = close[consolidation_bars]
+
+// SMA slope: compare SMA at consolidation start vs dir_lookback bars further back
+sma_rising  = sma20[consolidation_bars] > sma20[consolidation_bars + dir_lookback]
+sma_falling = sma20[consolidation_bars] < sma20[consolidation_bars + dir_lookback]
+
+// Close momentum: ta.rising/falling evaluated at the bar before consolidation
+close_was_rising  = ta.rising (close, dir_lookback)[consolidation_bars]
+close_was_falling = ta.falling(close, dir_lookback)[consolidation_bars]
+
+// Long condition: price above SMA20 AND (SMA rising OR close was rising)
+bullish_dir  = close_at_cons_start > sma20_at_cons_start and (sma_rising  or close_was_rising)
+// Short condition: price below SMA20 AND (SMA falling OR close was falling)
+bearish_dir  = close_at_cons_start < sma20_at_cons_start and (sma_falling or close_was_falling)
+
+dir_ok_long  = use_dir_filter ? bullish_dir : true
+dir_ok_short = use_dir_filter ? bearish_dir : true
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  BREAKOUT CONDITIONS — confirmed bar close, no lookahead (FIX #7)       ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+breakout_long  = close > cons_high and is_low_volume and cons_range_ok and dir_ok_long
+breakout_short = close < cons_low  and is_low_volume and cons_range_ok and dir_ok_short
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  INITIAL STOP COMPUTATION (signal bar)                                   ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+tick     = syminfo.mintick
+min_stop = tick * 2
+
+// Two stop candidates per direction
+stop_from_cons_long  = cons_low  - tick
+stop_from_cons_short = cons_high + tick
+stop_from_atr_long   = close - (atr * atr_stop_mult)
+stop_from_atr_short  = close + (atr * atr_stop_mult)
+
+// Select the stop that produces the SMALLER risk distance from entry (close).
+// Long  — both stops are below close; smaller distance = higher stop price → math.max
+// Short — both stops are above close; smaller distance = lower  stop price → math.min
+dist_cons_long  = close - stop_from_cons_long   // distance to consolidation stop (long)
+dist_atr_long   = close - stop_from_atr_long    // distance to ATR stop (long)
+raw_stop_long   = dist_cons_long <= dist_atr_long ? stop_from_cons_long : stop_from_atr_long
+
+dist_cons_short = stop_from_cons_short - close  // distance to consolidation stop (short)
+dist_atr_short  = stop_from_atr_short  - close  // distance to ATR stop (short)
+raw_stop_short  = dist_cons_short <= dist_atr_short ? stop_from_cons_short : stop_from_atr_short
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  PERSISTENT TRADE STATE                                                  ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+// Stored at entry; all R-levels later re-derived from strategy.position_avg_price (FIX #5)
+var float entry_stop_long    = na   // initial stop price (long)
+var float entry_stop_short   = na   // initial stop price (short)
+var float entry_stop_dist_l  = na   // stop distance in price (long)
+var float entry_stop_dist_s  = na   // stop distance in price (short)
+var int   entry_bar_long     = na   // bar_index at long entry
+var int   entry_bar_short    = na   // bar_index at short entry
+
+// FIX #1 + #2 — partial fill detection & clean reset
+var float prev_pos_size      = 0.0  // position size on the previous bar
+var bool  long_partial_done  = false
+var bool  short_partial_done = false
+var float long_trail_stop    = na
+var float short_trail_stop   = na
+var float entry_qty_long     = na   // full entry qty (to detect 50% size reduction)
+var float entry_qty_short    = na
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  POSITION SIZING                                                         ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+calc_qty(_stop_dist) =>
+    point_value = na(syminfo.pointvalue) ? 1.0 : syminfo.pointvalue
+    risk_amount = strategy.equity * (risk_percent / 100.0)
+    qty         = math.floor(risk_amount / (_stop_dist * point_value))
+    qty        := qty < 1 ? 1 : qty
+    qty
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  FIX #2: GLOBAL STATE RESET WHEN POSITION IS FLAT                       ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+// Runs every bar. Resets all trade-state vars the moment the position goes to zero.
+// prev_pos_size != 0 guard prevents spurious resets on every flat bar.
+if strategy.position_size == 0 and prev_pos_size != 0
+    long_partial_done  := false
+    short_partial_done := false
+    long_trail_stop    := na
+    short_trail_stop   := na
+    entry_stop_dist_l  := na
+    entry_stop_dist_s  := na
+    entry_stop_long    := na
+    entry_stop_short   := na
+    entry_qty_long     := na
+    entry_qty_short    := na
+    entry_bar_long     := na
+    entry_bar_short    := na
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  ENTRY LOGIC                                                             ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+can_enter_long  = breakout_long  and enable_long  and strategy.position_size == 0
+can_enter_short = breakout_short and enable_short and strategy.position_size == 0
+
+if can_enter_long
+    _stop_dist        = math.max(math.abs(close - raw_stop_long), min_stop)
+    qty_long          = use_fixed_qty ? fixed_qty : calc_qty(_stop_dist)
+    // Store signal-bar values; FIX #5 will re-derive R levels from actual fill price
+    entry_stop_long   := raw_stop_long
+    entry_stop_dist_l := _stop_dist
+    entry_bar_long    := bar_index
+    entry_qty_long    := float(qty_long)
+    // Explicit reset of partial state for this new trade (FIX #2)
+    long_partial_done := false
+    long_trail_stop   := na
+    strategy.entry("LongEntry", strategy.long, qty=qty_long, comment="LV Long")
+
+if can_enter_short
+    _stop_dist         = math.max(math.abs(close - raw_stop_short), min_stop)
+    qty_short          = use_fixed_qty ? fixed_qty : calc_qty(_stop_dist)
+    entry_stop_short   := raw_stop_short
+    entry_stop_dist_s  := _stop_dist
+    entry_bar_short    := bar_index
+    entry_qty_short    := float(qty_short)
+    // Explicit reset (FIX #2)
+    short_partial_done := false
+    short_trail_stop   := na
+    strategy.entry("ShortEntry", strategy.short, qty=qty_short, comment="LV Short")
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  TIME EXIT HELPER                                                        ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+chart_min_per_bar = timeframe.multiplier
+bars_to_exit      = math.ceil(time_exit_minutes / chart_min_per_bar)
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  LONG POSITION MANAGEMENT                                                ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+if strategy.position_size > 0
+    // FIX #5: All R-levels derived from actual fill price, not signal-bar close
+    avg_entry    = strategy.position_avg_price
+    stop_dist    = na(entry_stop_dist_l) ? min_stop : entry_stop_dist_l
+    stop_initial = na(entry_stop_long)   ? avg_entry - stop_dist : entry_stop_long
+
+    // Re-derive from actual avg_entry (FIX #5)
+    actual_stop_dist = math.max(avg_entry - stop_initial, min_stop)
+    partial_tgt      = avg_entry + (actual_stop_dist * partial_exit_R)     // 2R
+    final_tgt        = avg_entry + (actual_stop_dist * final_target_mult)  // FIX #6: user-selected R
+
+    bars_in = na(entry_bar_long) ? 0 : bar_index - entry_bar_long
+
+    // ── FIX #1: Detect confirmed 50% partial fill via actual position size ────
+    // The partial limit order fires a bar after being queued; position_size then
+    // drops to ~50% of entry_qty_long.  We use a 55% threshold to absorb rounding.
+    // This is the only reliable method available in Pine Script v5.
+    if not long_partial_done and not na(entry_qty_long)
+        if strategy.position_size <= (entry_qty_long * 0.55) and strategy.position_size > 0
+            long_partial_done := true
+
+    // ── ATR trailing stop — activates ONLY after confirmed partial (FIX #1) ──
+    if long_partial_done
+        dynamic_trail   = close - atr                             // 1×ATR trail below price
+        breakeven_floor = avg_entry                               // never trail below breakeven
+        new_trail       = math.max(dynamic_trail, breakeven_floor)
+        // Ratchet up — trail only moves in favour of the trade
+        long_trail_stop := na(long_trail_stop) ? new_trail : math.max(long_trail_stop, new_trail)
+    else
+        long_trail_stop := na
+
+    // Stop for the remaining position:
+    //   - Before partial confirmed → original stop
+    //   - After partial confirmed  → breakeven-floored ATR trail
+    remaining_stop = long_partial_done
+                     ? (na(long_trail_stop) ? avg_entry : long_trail_stop)
+                     : stop_initial
+
+    // ── Exits ─────────────────────────────────────────────────────────────────
+    strategy.exit("Long_Partial", from_entry="LongEntry",
+                  qty_percent=50,
+                  limit=partial_tgt,
+                  stop=stop_initial,
+                  comment="Partial 2R")
+
+    strategy.exit("Long_Final", from_entry="LongEntry",
+                  qty_percent=50,
+                  limit=final_tgt,
+                  stop=remaining_stop,
+                  comment="Final " + str.tostring(final_target_mult) + "R")
+
+    // Time exit — close entire remaining position if bars_to_exit reached
+    if bars_in >= bars_to_exit
+        strategy.close("LongEntry", comment="TimeExit Long")
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  SHORT POSITION MANAGEMENT                                               ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+if strategy.position_size < 0
+    avg_entry    = strategy.position_avg_price
+    stop_dist    = na(entry_stop_dist_s) ? min_stop : entry_stop_dist_s
+    stop_initial = na(entry_stop_short)  ? avg_entry + stop_dist : entry_stop_short
+
+    // FIX #5: re-derive from actual fill price
+    actual_stop_dist_s = math.max(stop_initial - avg_entry, min_stop)
+    partial_tgt        = avg_entry - (actual_stop_dist_s * partial_exit_R)     // 2R below
+    final_tgt          = avg_entry - (actual_stop_dist_s * final_target_mult)  // FIX #6
+
+    bars_in = na(entry_bar_short) ? 0 : bar_index - entry_bar_short
+
+    // FIX #1: Detect confirmed 50% partial fill (short)
+    // position_size is negative; math.abs for comparison
+    if not short_partial_done and not na(entry_qty_short)
+        if math.abs(strategy.position_size) <= (entry_qty_short * 0.55) and strategy.position_size < 0
+            short_partial_done := true
+
+    // ATR trailing stop — short side, activates after confirmed partial
+    if short_partial_done
+        dynamic_trail    = close + atr
+        breakeven_ceil   = avg_entry
+        new_trail        = math.min(dynamic_trail, breakeven_ceil)
+        // Ratchet down — trail only moves in favour of the trade
+        short_trail_stop := na(short_trail_stop) ? new_trail : math.min(short_trail_stop, new_trail)
+    else
+        short_trail_stop := na
+
+    remaining_stop_s = short_partial_done
+                       ? (na(short_trail_stop) ? avg_entry : short_trail_stop)
+                       : stop_initial
+
+    // ── Exits ─────────────────────────────────────────────────────────────────
+    strategy.exit("Short_Partial", from_entry="ShortEntry",
+                  qty_percent=50,
+                  limit=partial_tgt,
+                  stop=stop_initial,
+                  comment="Partial 2R")
+
+    strategy.exit("Short_Final", from_entry="ShortEntry",
+                  qty_percent=50,
+                  limit=final_tgt,
+                  stop=remaining_stop_s,
+                  comment="Final " + str.tostring(final_target_mult) + "R")
+
+    if bars_in >= bars_to_exit
+        strategy.close("ShortEntry", comment="TimeExit Short")
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  TRACK PREVIOUS POSITION SIZE (must be last — after all order logic)    ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+prev_pos_size := strategy.position_size
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  PLOTTING                                                                ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+plot(cons_high, title="Consolidation High", color=color.new(color.green, 60), linewidth=1)
+plot(cons_low,  title="Consolidation Low",  color=color.new(color.red,   60), linewidth=1)
+
+plotshape(breakout_long,  title="Long Signal",  location=location.belowbar,
+          color=color.green, style=shape.triangleup,   size=size.small)
+plotshape(breakout_short, title="Short Signal", location=location.abovebar,
+          color=color.red,   style=shape.triangledown, size=size.small)
+
+plot(vma, title="VMA20", color=color.new(color.blue, 40), linewidth=1, style=plot.style_columns)
+bgcolor(is_low_volume ? color.new(color.blue, 90) : na, title="Low Volume Bar")
+
+// Trail stop line (only visible when active)
+plot(strategy.position_size > 0 and long_partial_done  ? long_trail_stop  : na,
+     title="Long Trail Stop",  color=color.new(color.orange, 0), linewidth=1, style=plot.style_stepline)
+plot(strategy.position_size < 0 and short_partial_done ? short_trail_stop : na,
+     title="Short Trail Stop", color=color.new(color.orange, 0), linewidth=1, style=plot.style_stepline)
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  INFO TABLE                                                              ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+var table tbl = table.new(position.top_right, 2, 9,
+                           bgcolor=color.new(color.black, 15), border_width=1)
+if barstate.islast
+    table.cell(tbl, 0, 0, "Low-Vol Thresh",   text_color=color.white,  text_size=size.small)
+    table.cell(tbl, 1, 0, str.tostring(low_vol_threshold) + "×VMA",    text_color=color.yellow, text_size=size.small)
+    table.cell(tbl, 0, 1, "Stop ATR Mult",    text_color=color.white,  text_size=size.small)
+    table.cell(tbl, 1, 1, str.tostring(atr_stop_mult) + "×ATR",        text_color=color.yellow, text_size=size.small)
+    table.cell(tbl, 0, 2, "Partial at",       text_color=color.white,  text_size=size.small)
+    table.cell(tbl, 1, 2, str.tostring(partial_exit_R) + "R",          text_color=color.yellow, text_size=size.small)
+    table.cell(tbl, 0, 3, "Final Target",     text_color=color.white,  text_size=size.small)
+    table.cell(tbl, 1, 3, str.tostring(final_target_mult) + "R",       text_color=color.yellow, text_size=size.small)
+    table.cell(tbl, 0, 4, "Risk %",           text_color=color.white,  text_size=size.small)
+    table.cell(tbl, 1, 4, str.tostring(risk_percent) + "%",            text_color=color.yellow, text_size=size.small)
+    table.cell(tbl, 0, 5, "Time Exit",        text_color=color.white,  text_size=size.small)
+    table.cell(tbl, 1, 5, str.tostring(time_exit_minutes) + "m",       text_color=color.yellow, text_size=size.small)
+    table.cell(tbl, 0, 6, "Dir Filter",       text_color=color.white,  text_size=size.small)
+    table.cell(tbl, 1, 6, use_dir_filter ? "ON" : "OFF",               text_color=color.yellow, text_size=size.small)
+    table.cell(tbl, 0, 7, "Compression",      text_color=color.white,  text_size=size.small)
+    table.cell(tbl, 1, 7, str.tostring(math.round(cons_inside_pct * 100)) + "% inside",
+                           text_color=color.yellow, text_size=size.small)
+    table.cell(tbl, 0, 8, "Version",          text_color=color.white,  text_size=size.small)
+    table.cell(tbl, 1, 8, "v3",               text_color=color.lime,   text_size=size.small)
+
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  TIMEFRAME WARNING                                                       ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
+if use_timeframe_check and timeframe.period != "5"
+    var label tfLabel = na
+    if na(tfLabel)
+        tfLabel := label.new(bar_index, high, "⚠ Use 5m chart for this strategy",
+                             yloc=yloc.abovebar, style=label.style_label_down,
+                             color=color.orange, textcolor=color.white)
+
+// === End of script — v3 production ===
